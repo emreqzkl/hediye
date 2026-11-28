@@ -1,0 +1,573 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Beyaz Şişko Kedi 3D</title>
+<style>
+:root { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: #14161c; overflow: hidden; }
+canvas {
+  position: fixed; inset: 0; width: 100vw; height: 100vh;
+  touch-action: none; cursor: grab; user-select: none;
+  -webkit-user-select: none; -webkit-tap-highlight-color: transparent;
+}
+canvas.dragging { cursor: grabbing; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+
+const BG = '#14161c';
+const CAM_D = 300;
+const RAMP = ['·', '░', '▒', '▓', '█'];
+const LX = -0.35, LY = -0.55, LZ = -0.75;
+const LL = Math.hypot(LX, LY, LZ);
+const LIGHT = [LX / LL, LY / LL, LZ / LL];
+
+let W = 0, H = 0, dpr = 1, minDim = 1;
+let cols = 0, rows = 0, cellW = 8, cellH = 12, fontPx = 12, FONT = '';
+let cx = 0, cy = 0, Sz = 1;
+let zBuf, chBuf, colBuf;
+let stars = [], shadow = [];
+let meowA = 0, bubble = null, audioCtx = null, meowDone = -1;
+
+function initAudio() {
+  if (audioCtx) return;
+  try {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    audioCtx.resume();
+  } catch (e) { audioCtx = null; }
+}
+
+function playMeow() {
+  if (!audioCtx) return;
+  try {
+    const a = audioCtx, n = a.currentTime, d = 0.75;
+    const osc = a.createOscillator();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(520, n);
+    osc.frequency.linearRampToValueAtTime(900, n + 0.22);
+    osc.frequency.linearRampToValueAtTime(620, n + d);
+    const f = a.createBiquadFilter();
+    f.type = 'bandpass';
+    f.Q.value = 3.5;
+    f.frequency.setValueAtTime(700, n);
+    f.frequency.linearRampToValueAtTime(1900, n + 0.25);
+    f.frequency.linearRampToValueAtTime(900, n + d);
+    const g = a.createGain();
+    g.gain.setValueAtTime(0.0001, n);
+    g.gain.exponentialRampToValueAtTime(0.5, n + 0.08);
+    g.gain.exponentialRampToValueAtTime(0.0001, n + d);
+    osc.connect(f); f.connect(g); g.connect(a.destination);
+    osc.start(n);
+    osc.stop(n + d + 0.05);
+  } catch (e) {}
+}
+let yaw = 0, pitch = -0.2, vyaw = 0, vpitch = 0, zoom = 1, idle = 1, auto = 0;
+let sY = 0, cY = 1, sP = 0, cP = 1;
+let dragging = false, lastX = 0, lastY = 0, pinchDist = 0, lastTapT = 0, lastTapX = 0, lastTapY = 0;
+const pointers = new Map();
+
+function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+function rng(seed) {
+  let s = seed;
+  return () => { s = (s * 16807) % 2147483647; return (s - 1) / 2147483646; };
+}
+function add(a, b) { return [a[0] + b[0], a[1] + b[1], a[2] + b[2]]; }
+function sub(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
+function scale(a, k) { return [a[0] * k, a[1] * k, a[2] * k]; }
+function cross(a, b) {
+  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+}
+function len(a) { return Math.hypot(a[0], a[1], a[2]); }
+function norm(a) {
+  const l = len(a);
+  return l < 1e-9 ? [0, 0, 0] : [a[0] / l, a[1] / l, a[2] / l];
+}
+function bez(A, C, B, u) {
+  const v = 1 - u;
+  return [
+    v * v * A[0] + 2 * v * u * C[0] + u * u * B[0],
+    v * v * A[1] + 2 * v * u * C[1] + u * u * B[1],
+    v * v * A[2] + 2 * v * u * C[2] + u * u * B[2]
+  ];
+}
+
+function setRot() {
+  const a = yaw + auto;
+  sY = Math.sin(a); cY = Math.cos(a);
+  sP = Math.sin(pitch); cP = Math.cos(pitch);
+}
+function rotV(v) {
+  const x1 = v[0] * cY + v[2] * sY;
+  const z1 = -v[0] * sY + v[2] * cY;
+  const y1 = v[1] * cP - z1 * sP;
+  const z2 = v[1] * sP + z1 * cP;
+  return [x1, y1, z2];
+}
+
+// 0 beyaz tüy, 2 pembe, 3 göz, 4 parlama, 5 ağız, 6 bıyık, 7 gölge, 8 yanak
+function matColor(mat, lum, br) {
+  switch (mat) {
+    case 0: return `hsl(28, 14%, ${52 + 44 * lum}%)`;
+    case 2: return `hsl(350, 72%, ${58 + 32 * lum}%)`;
+    case 3: return `hsl(215, 30%, ${5 + 10 * lum}%)`;
+    case 9: return `hsl(208, 28%, ${24 + 24 * lum}%)`;
+    case 4: return '#fff';
+    case 5: return `hsl(10, 25%, ${28 + 20 * lum}%)`;
+    case 6: return `hsl(0, 0%, ${60 + 32 * lum}%)`;
+    case 7: return `hsl(220, 20%, ${12 + 12 * lum}%)`;
+    case 8: return `hsl(350, 60%, ${66 + 26 * lum}%)`;
+    case 11: return `hsl(230, 18%, ${3 + 12 * lum}%)`;
+    case 12: return `hsl(350, 55%, ${12 + 12 * lum}%)`;
+  }
+  return '#fff';
+}
+
+let rollC = null, cR = 1, sR = 0;
+function plot(P, n, mat, br) {
+  if (rollC) {
+    const dx = P[0] - rollC[0], dy = P[1] - rollC[1];
+    P = [rollC[0] + dx * cR - dy * sR, rollC[1] + dx * sR + dy * cR, P[2]];
+    n = [n[0] * cR - n[1] * sR, n[0] * sR + n[1] * cR, n[2]];
+  }
+  const q = rotV(P);
+  const depth = q[2] + CAM_D;
+  if (depth <= 5) return;
+  const k = CAM_D / depth;
+  const col = Math.floor((cx + q[0] * Sz * k) / cellW);
+  const row = Math.floor((cy + q[1] * Sz * k) / cellH);
+  if (col < 0 || row < 0 || col >= cols || row >= rows) return;
+  const idx = row * cols + col;
+  if (q[2] >= zBuf[idx]) return;
+  const rn = rotV(n);
+  const ln = Math.abs(rn[0] * LIGHT[0] + rn[1] * LIGHT[1] + rn[2] * LIGHT[2]);
+  const lum = 0.22 + 0.78 * ln;
+  zBuf[idx] = q[2];
+  chBuf[idx] = RAMP[Math.min(RAMP.length - 1, Math.floor(lum * RAMP.length))];
+  colBuf[idx] = matColor(mat, lum, br);
+}
+
+function resize() {
+  W = window.innerWidth;
+  H = window.innerHeight;
+  dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.floor(W * dpr);
+  canvas.height = Math.floor(H * dpr);
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  minDim = Math.min(W, H);
+  fontPx = Math.max(4, Math.min(7, Math.floor(minDim / 135)));
+  FONT = fontPx + 'px ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", monospace';
+  ctx.font = FONT;
+  cellW = ctx.measureText('M').width;
+  cellH = fontPx;
+  cols = Math.max(20, Math.floor(W / cellW));
+  rows = Math.max(12, Math.floor(H / cellH));
+  const N = cols * rows;
+  zBuf = new Float32Array(N);
+  chBuf = new Array(N);
+  colBuf = new Array(N);
+  cx = cols * cellW / 2;
+  cy = rows * cellH / 2 + minDim * 0.2;
+
+  const r = rng(42);
+  stars = [];
+  const ns = Math.floor(N / 60);
+  for (let i = 0; i < ns; i++) {
+    stars.push({
+      x: Math.floor(r() * cols), y: Math.floor(r() * rows),
+      ph: r() * Math.PI * 2, f: 0.8 + r() * 2.4, big: r() < 0.06
+    });
+  }
+  const r2 = rng(5);
+  shadow = [];
+  for (let i = 0; i < 700; i++) {
+    const a = r2() * Math.PI * 2;
+    const d = Math.sqrt(r2());
+    shadow.push([Math.cos(a) * d * 32, 0, Math.sin(a) * d * 25]);
+  }
+}
+
+function drawStars(t) {
+  for (const s of stars) {
+    const b = 0.5 + 0.5 * Math.sin(t * s.f + s.ph);
+    const alpha = 0.12 + 0.88 * b * b;
+    let ch;
+    if (s.big) ch = b > 0.6 ? '✦' : '✧';
+    else ch = b > 0.75 ? '+' : (b > 0.4 ? '·' : '.');
+    const idx = s.y * cols + s.x;
+    zBuf[idx] = 1e9;
+    chBuf[idx] = ch;
+    colBuf[idx] = `hsla(215, 80%, 78%, ${alpha})`;
+  }
+}
+
+function ell(c, r, mat, br) {
+  const m = Math.max(r[0], r[1], r[2]);
+  const nLat = Math.ceil(m * 3.4), nLon = Math.ceil(m * 5.5);
+  for (let i = 0; i <= nLat; i++) {
+    const ph = i / nLat * Math.PI, sp = Math.sin(ph), cp = Math.cos(ph);
+    const nl = Math.max(6, Math.ceil(nLon * sp));
+    for (let j = 0; j < nl; j++) {
+      const th = j / nl * Math.PI * 2;
+      const d = [sp * Math.sin(th), -cp, sp * Math.cos(th)];
+      const f = 1 + 0.045 * clamp((d[2] + 0.9) / 0.9, 0, 1) * Math.sin(th * 17 + ph * 13) * Math.sin(ph * 9);
+      plot([c[0] + d[0] * r[0] * f, c[1] + d[1] * r[1] * f, c[2] + d[2] * r[2] * f],
+        norm([d[0] / r[0], d[1] / r[1], d[2] / r[2]]), mat, br);
+    }
+  }
+}
+
+function ear(Hc, sg, tw) {
+  const base = [Hc[0] + sg * 7.8, Hc[1] - 9.8, Hc[2] + 0.5];
+  const up = norm([sg * 0.35 + tw, -1, 0.05]);
+  for (let ui = 0; ui <= 24; ui++) {
+    const u = ui / 24;
+    const w = 5.4 * (1 - Math.pow(u, 1.8) * 0.9) + 0.2;
+    for (let vi = -10; vi <= 10; vi++) {
+      const v = vi / 10;
+      const P = add(add(base, scale(up, 8.8 * u)), [v * w, 0, 0]);
+      plot(P, [0, 0, -1], 0, 1);
+      if (u > 0.06 && u < 0.85 && Math.abs(v) < 0.62 * (1 - u * 0.9)) {
+        plot(add(P, [0, 0, -0.7]), [0, 0, -1], 2, 1);
+      }
+    }
+  }
+}
+
+function eye(Hc, hr, sg, lid) {
+  const ed = norm([sg * 0.37, 0.02, -0.92]);
+  for (let ix = -12; ix <= 12; ix++) {
+    for (let iy = -12; iy <= 12; iy++) {
+      const ex = ix / 12 * 0.25, ey = iy / 12 * 0.28;
+      const rr = Math.hypot(ex / 0.25, ey / (0.28 * lid));
+      if (rr > 1) continue;
+      const d = norm([ed[0] + ex, ed[1] + ey, ed[2]]);
+      const glint = lid > 0.5 && Math.hypot(ex + sg * 0.07 * -1, ey + 0.09) < 0.07;
+      plot([Hc[0] + d[0] * hr[0] * 1.03, Hc[1] + d[1] * hr[1] * 1.03, Hc[2] + d[2] * hr[2] * 1.03],
+        [d[0], d[1], d[2]], glint ? 4 : (rr > 0.68 ? 9 : 3), 1);
+    }
+  }
+}
+
+function onHeadDir(Hc, hr, d, k) {
+  const n = norm(d);
+  return [Hc[0] + n[0] * hr[0] * k, Hc[1] + n[1] * hr[1] * k, Hc[2] + n[2] * hr[2] * k];
+}
+
+// Siyah papyon
+function drawBow() {
+  const yk = -23, zk = -12.3;
+  for (const sg of [-1, 1]) {
+    for (let ui = 0; ui <= 24; ui++) {
+      const u = ui / 24;
+      const h = 1.0 + 2.2 * u + 0.5 * Math.sin(Math.PI * u);
+      const x = sg * (1.4 + 5.6 * u);
+      for (let vi = -14; vi <= 14; vi++) {
+        const v = vi / 14;
+        const z = zk + 0.025 * x * x - 0.7 * (1 - v * v) * (1 - u * 0.3);
+        plot([x, yk + v * h, z], norm([sg * 0.25, 0, -1]), 11, 1);
+      }
+    }
+  }
+  ell([0, yk, zk - 0.6], [1.7, 2.1, 1.5], 11, 1);
+}
+
+function drawCat(t) {
+  const br = Math.sin(t * 1.8);
+  const sc = clamp((t % 12 - 6) / 2.8, 0, 1);
+  const env = Math.min(1, Math.sin(Math.PI * sc) * 3);
+  const mt = clamp((t % 14 - 10) / 1.3, 0, 1);
+  const open = Math.sin(Math.PI * mt) * (0.75 + 0.25 * Math.sin(t * 16));
+  meowA = Math.sin(Math.PI * mt);
+  const p20 = t % 20;
+  const bump = (s) => Math.min(1, Math.sin(Math.PI * clamp(s, 0, 1)) * 2.2);
+  const tilt = 0.32 * (bump((p20 - 2) / 3) - bump((p20 - 13) / 3));
+  cR = Math.cos(tilt); sR = Math.sin(tilt);
+  const hx = Math.sin(t * 0.6) * 0.7 + env * 2.2 + tilt * 5;
+  const Hc = [hx, -36 + 0.25 * br, 0];
+  const hr = [14, 12.2, 12];
+  const lid = env > 0.3 ? 0.3 : ((t % 4.3) > 4.12 ? 0.12 : 1);
+
+  // Gövde, bacaklar, patiler
+  ell([0, -17, 2], [16.5, 16 * (1 + 0.015 * br), 14], 0, 1);
+  ell([13, -9, 4], [7, 9, 10], 0, 1);
+  ell([-13, -9, 4], [7, 9, 10], 0, 1);
+  const wig = Math.sin(t * 24) * 1.5 * env;
+  const rest = [10, -1.8, -6.5];
+  const tgt = [Hc[0] + 10, Hc[1] - 9 + wig, -1.5 + wig * 0.6];
+  const fp = [rest[0] + (tgt[0] - rest[0]) * env, rest[1] + (tgt[1] - rest[1]) * env, rest[2] + (tgt[2] - rest[2]) * env];
+  ell(fp, [4 - 0.6 * env, 2.4 + 0.9 * env, 6 - 2.6 * env], 0, 1);
+  if (env > 0.02) {
+    for (let i = 1; i <= 5; i++) {
+      const u = i / 6, rr = 6.2 - 2.6 * u;
+      ell([13 + (fp[0] - 13) * u, -9 + (fp[1] + 9) * u, 4 + (fp[2] - 4) * u], [rr, rr * 1.05, rr], 0, 1);
+    }
+  }
+  ell([-10, -1.8, -6.5], [4, 2.4, 6], 0, 1);
+  ell([6, -8, -10], [4.2, 9, 4.5], 0, 1);
+  ell([-6, -8, -10], [4.2, 9, 4.5], 0, 1);
+  ell([6, -2, -13], [4.5, 2.8, 5], 0, 1);
+  ell([-6, -2, -13], [4.5, 2.8, 5], 0, 1);
+  for (const sg of [-1, 1]) {
+    for (let k = -1; k <= 1; k++) {
+      const dx = k * 1.9;
+      for (let s = 0; s <= 8; s++) {
+        const y = -3.6 + s * 0.4, yy = (y + 2) / 2.8;
+        const z = -13 - 5 * Math.sqrt(Math.max(0, 1 - (dx / 4.5) ** 2 - yy * yy)) - 0.3;
+        plot([sg * 6 + dx, y, z], [0, 0, -1], 5, 1);
+      }
+    }
+  }
+
+  // Kafa ve kulaklar
+  rollC = [Hc[0], Hc[1] + 11, Hc[2]];
+  ell(Hc, hr, 0, 1);
+  const tw = Math.max(0, Math.sin(t * 0.9 + 1)) ** 12 * 0.5;
+  ear(Hc, -1, 0);
+  ear(Hc, 1, tw);
+  rollC = null;
+  drawBow();
+  rollC = [Hc[0], Hc[1] + 11, Hc[2]];
+
+  // Yüz
+  eye(Hc, hr, -1, lid);
+  eye(Hc, hr, 1, lid);
+  for (let ix = -6; ix <= 6; ix++) {
+    for (let iy = -5; iy <= 5; iy++) {
+      const ex = ix / 6 * 0.1, ey = iy / 5 * 0.07;
+      if (Math.abs(ex) > 0.1 * (1 - (ey + 0.07) / 0.15)) continue;
+      plot(onHeadDir(Hc, hr, [ex, 0.2 + ey, -0.99], 1.03), [0, 0, -1], 2, 1);
+    }
+  }
+  for (let s = 0; s <= 14; s++) {
+    const u = s / 14;
+    for (const sg of [-1, 1]) {
+      plot(onHeadDir(Hc, hr, [sg * u * 0.22, 0.31 + 0.04 * Math.sin(Math.PI * u), -0.97], 1.03), [0, 0, -1], 5, 1);
+    }
+    plot(onHeadDir(Hc, hr, [0, 0.25 + u * 0.05, -0.99], 1.03), [0, 0, -1], 5, 1);
+  }
+  if (open > 0.05) {
+    for (let ix = -10; ix <= 10; ix++) {
+      for (let iy = -10; iy <= 10; iy++) {
+        if (Math.hypot(ix, iy) > 10) continue;
+        const d = [ix / 10 * 0.15, 0.37 + 0.06 * open + iy / 10 * 0.12 * open, -0.95];
+        plot(onHeadDir(Hc, hr, d, 1.04), [0, 0, -1], iy > 2 ? 2 : 12, 1);
+      }
+    }
+  }
+  for (const sg of [-1, 1]) {
+    for (let ix = -10; ix <= 10; ix++) {
+      for (let iy = -10; iy <= 10; iy++) {
+        const ex = ix / 10 * 0.22, ey = iy / 10 * 0.14;
+        if (Math.hypot(ex / 0.22, ey / 0.14) > 1) continue;
+        plot(onHeadDir(Hc, hr, [sg * 0.74 + ex, 0.3 + ey, -0.65], 1.02), [sg * 0.5, 0, -1], 8, 1);
+      }
+    }
+    for (let k = 0; k < 3; k++) {
+      const S = [Hc[0] + sg * 9.5, Hc[1] + 5 + k * 1.2, Hc[2] - 10.6];
+      const dd = norm([sg, (k - 1) * 0.3, -0.18]);
+      for (let s = 0; s <= 24; s++) plot(add(S, scale(dd, s * 0.85)), [0, -1, 0], 6, 1);
+    }
+  }
+
+  if (meowA > 0.02) {
+    const q = rotV([Hc[0], Hc[1], Hc[2]]);
+    const k = CAM_D / (q[2] + CAM_D);
+    bubble = { x: cx + q[0] * Sz * k, y: cy + q[1] * Sz * k, a: meowA, s: Sz * k };
+  } else bubble = null;
+  rollC = null;
+  // Kuyruk
+  const sw = Math.sin(t * 1.1) * 3;
+  const wag = Math.sin(t * 2.8), wag2 = Math.sin(t * 2.8 - 0.7);
+  const A = [11, -6, 10], C = [34 + 4 * wag2, -8, 8], B = [26 + 8 * wag, -34 + 1.5 * Math.cos(t * 2.8), 6 + 2 * Math.cos(t * 2.8)];
+  const N = 70;
+  const pts = [];
+  for (let i = 0; i <= N; i++) pts.push(bez(A, C, B, i / N));
+  for (let i = 0; i <= N; i++) {
+    const T = norm(sub(pts[Math.min(i + 1, N)], pts[Math.max(i - 1, 0)]));
+    const s1 = norm(cross(T, [0, 1, 0]));
+    const s2 = cross(T, s1);
+    const rad = 4.2 + 0.8 * Math.sin(Math.PI * i / N) - 0.5 * i / N;
+    for (let j = 0; j < 14; j++) {
+      const a = j / 14 * Math.PI * 2;
+      const rd = add(scale(s1, Math.cos(a)), scale(s2, Math.sin(a)));
+      plot(add(pts[i], scale(rd, rad)), rd, 0, 1);
+    }
+  }
+}
+
+function drawFrame(t) {
+  zBuf.fill(Infinity);
+  chBuf.fill(null);
+  colBuf.fill(null);
+  drawStars(t);
+  drawCat(t);
+}
+
+function render() {
+  ctx.fillStyle = BG;
+  ctx.fillRect(0, 0, W, H);
+  ctx.font = FONT;
+  ctx.textBaseline = 'top';
+  for (let i = 0; i < chBuf.length; i++) {
+    const ch = chBuf[i];
+    if (ch === null) continue;
+    const r = Math.floor(i / cols);
+    const c = i - r * cols;
+    ctx.fillStyle = colBuf[i];
+    ctx.fillText(ch, c * cellW, r * cellH);
+  }
+  if (bubble) {
+    const GL = {
+      m: ['11011', '10101', '10101', '10001', '10001'],
+      e: ['01110', '10001', '11111', '10000', '01110'],
+      o: ['01110', '10001', '10001', '10001', '01110'],
+      w: ['10001', '10001', '10101', '10101', '01010']
+    };
+    const kx = fontPx >= 5 ? 3 : 2, ky = fontPx >= 5 ? 2 : 1;
+    const txt = 'meow';
+    const padX = 2 * kx, padY = ky + 1;
+    const bwC = (txt.length * 6 - 1) * kx + padX * 2, bhR = 5 * ky + padY * 2;
+    const bc = clamp(Math.floor((bubble.x + bubble.s * 10) / cellW), 1, cols - bwC - 1);
+    const br = clamp(Math.floor((bubble.y - bubble.s * 30) / cellH) - bhR, 1, rows - bhR - 8);
+    const cell = (c, r, color) => {
+      ctx.fillStyle = color;
+      ctx.fillRect(c * cellW, r * cellH, cellW + 0.6, cellH + 0.6);
+    };
+    ctx.globalAlpha = Math.min(1, bubble.a * 2);
+    for (let r = 0; r < bhR; r++) {
+      for (let c = 0; c < bwC; c++) {
+        const corner = (r === 0 || r === bhR - 1) && (c === 0 || c === bwC - 1);
+        if (!corner) cell(bc + c, br + r, '#f4f1ee');
+      }
+    }
+    for (let i = 0; i < 4; i++) {
+      for (let rr = 0; rr < ky; rr++) {
+        for (let c = 0; c < (4 - i) * kx; c++) cell(bc + 2 * kx + c, br + bhR + i * ky + rr, '#f4f1ee');
+      }
+    }
+    for (let li = 0; li < txt.length; li++) {
+      const g = GL[txt[li]];
+      for (let gy = 0; gy < 5; gy++) {
+        for (let gx = 0; gx < 5; gx++) {
+          if (g[gy][gx] !== '1') continue;
+          for (let dy = 0; dy < ky; dy++) {
+            for (let dx = 0; dx < kx; dx++) {
+              cell(bc + padX + (li * 6 + gx) * kx + dx, br + padY + gy * ky + dy, '#1c1c24');
+            }
+          }
+        }
+      }
+    }
+    ctx.globalAlpha = 1;
+  }
+  if (!audioCtx) {
+    ctx.font = '12px system-ui, sans-serif';
+    ctx.fillStyle = 'rgba(255,255,255,0.45)';
+    ctx.textAlign = 'center';
+    ctx.fillText('🔊 ses için ekrana dokun', W / 2, H - 28);
+    ctx.textAlign = 'start';
+  }
+}
+
+function resetView() {
+  yaw = 0; pitch = -0.2; vyaw = 0; vpitch = 0; zoom = 1;
+}
+
+function pinchDistance() {
+  const v = [...pointers.values()];
+  return Math.hypot(v[0].x - v[1].x, v[0].y - v[1].y);
+}
+
+canvas.addEventListener('pointerdown', (e) => {
+  initAudio();
+  canvas.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pointers.size === 1) {
+    const now = performance.now();
+    if (now - lastTapT < 300 && Math.hypot(e.clientX - lastTapX, e.clientY - lastTapY) < 30) {
+      resetView();
+      lastTapT = 0;
+    } else {
+      lastTapT = now; lastTapX = e.clientX; lastTapY = e.clientY;
+    }
+    dragging = true;
+    lastX = e.clientX; lastY = e.clientY;
+    vyaw = 0; vpitch = 0;
+    canvas.classList.add('dragging');
+  } else if (pointers.size === 2) {
+    pinchDist = pinchDistance();
+    dragging = true;
+  }
+});
+
+canvas.addEventListener('pointermove', (e) => {
+  if (!pointers.has(e.pointerId)) return;
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pointers.size === 1) {
+    const dx = e.clientX - lastX;
+    const dy = e.clientY - lastY;
+    lastX = e.clientX; lastY = e.clientY;
+    yaw -= dx * 0.008;
+    pitch += dy * 0.006;
+    vyaw = -dx * 0.008;
+    vpitch = dy * 0.006;
+  } else if (pointers.size === 2) {
+    const d = pinchDistance();
+    if (pinchDist > 0) zoom = clamp(zoom * d / pinchDist, 0.4, 2.5);
+    pinchDist = d;
+  }
+});
+
+function endPointer(e) {
+  pointers.delete(e.pointerId);
+  if (pointers.size === 0) {
+    dragging = false;
+    canvas.classList.remove('dragging');
+  } else if (pointers.size === 1) {
+    const p = [...pointers.values()][0];
+    lastX = p.x; lastY = p.y;
+  }
+  pinchDist = 0;
+}
+canvas.addEventListener('pointerup', endPointer);
+canvas.addEventListener('pointercancel', endPointer);
+
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  zoom = clamp(zoom * (e.deltaY > 0 ? 0.94 : 1.06), 0.4, 2.5);
+}, { passive: false });
+
+function frame(ms) {
+  const t = ms / 1000;
+  const mk = Math.floor(t / 14);
+  if (t % 14 >= 10 && meowDone !== mk) { meowDone = mk; playMeow(); }
+  if (!dragging) {
+    yaw += vyaw;
+    pitch += vpitch;
+    vyaw *= 0.92;
+    vpitch *= 0.92;
+  }
+  idle += ((dragging ? 0 : 1) - idle) * 0.04;
+  auto = Math.sin(t * 0.5) * 0.55 * idle;
+  pitch = clamp(pitch, -1.3, 1.3);
+  Sz = minDim * 0.0095 * zoom;
+  setRot();
+  drawFrame(t);
+  render();
+  requestAnimationFrame(frame);
+}
+
+window.addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
